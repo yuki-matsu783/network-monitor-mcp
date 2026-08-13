@@ -298,8 +298,10 @@ def resolve_settings_dir() -> Path:
 
 - ページ遷移・URL 変化・console.log/error などの「画面イベント」の収集
 - スクリーンショット・DOM スナップショット取得ツール
-- 実行中に増える新規 `BrowserContext`（別ウィンドウ）への追従
+- ~~実行中に増える新規 `BrowserContext`（別ウィンドウ）への追従~~ → v2 でスコープに取り込む（§16.5）
 - 設定ファイル（§7.1）の変更監視によるプロセス無停止でのホットリロード（初期実装は起動時読み込みのみ）
+
+> v1 の将来課題のうち「新規 `BrowserContext` 追従」は §16 の機能拡充設計で対応する。それ以外（画面イベント収集、スクリーンショット、ホットリロード、リクエストのモック・書き換え）は v2 でも引き続きスコープ外（§16.13）。
 
 ## 12. 技術スタック
 
@@ -349,3 +351,246 @@ def resolve_settings_dir() -> Path:
 1. §5.4 の「`Browser` オブジェクトを close せず保持し続けた場合のリソースリーク有無」は実装時に Playwright の挙動を確認して確定する。
 2. `pyproject.toml` のエントリポイント不整合の修正（§6 既知の不整合）。
 3. `httpx` を新規依存に追加するか、標準ライブラリで済ませるかは実装時に確定（現時点では標準ライブラリ方針で進める）。
+
+## 16. 機能拡充設計（v2）
+
+v1 リリース後のフィードバックで採用が決まった 10 項目を対象とする。既存の設計方針――**観測専用**（§1）、**ブラウザのライフサイクルに一切関与しない**（§5.4）――はここでも維持し、すべての新機能はこの制約の内側で設計する。
+
+### 16.0 対象一覧
+
+| # | 項目 | 分類 |
+|---|---|---|
+| 16.2 | 失敗リクエストの可視化 | 監視対象拡張 |
+| 16.3 | WebSocket 監視 | 監視対象拡張 |
+| 16.4 | タイミング情報の付加 | 監視対象拡張 |
+| 16.5 | 複数タブ／新規ウィンドウ追従 | 監視対象拡張 |
+| 16.6 | 統計サマリツール `get_summary` | 出力・検索性 |
+| 16.7 | 本文/URL 全文検索ツール `search_requests` | 出力・検索性 |
+| 16.8 | ステータスコードフィルタ | 出力・検索性 |
+| 16.9 | HAR エクスポート `export_har` | 出力・検索性 |
+| 16.10 | 機密情報の自動マスキング | 安全性・運用性 |
+| 16.11 | バッファのファイル永続化（JSONL） | 安全性・運用性 |
+
+### 16.1 データモデルの追加・変更（`models.py`）
+
+```python
+class TimingInfo(BaseModel):
+    """Playwright `Request.timing`（CDP ResourceTiming 相当）をそのまま写した、各フェーズの
+    所要時間（ミリ秒、リクエスト開始からの相対値）。取得できない値は -1 のまま保持する
+    （Playwright の仕様に合わせ、0 に丸めない）。"""
+    start_time: float
+    domain_lookup_start: float
+    domain_lookup_end: float
+    connect_start: float
+    connect_end: float
+    secure_connection_start: float
+    request_start: float
+    response_start: float
+    response_end: float
+
+
+class FailureInfo(BaseModel):
+    """`requestfailed` イベントで得られる失敗理由（§16.2）。"""
+    error_text: str
+    timestamp: float
+
+
+class WebSocketFrame(BaseModel):
+    """WebSocket の 1 フレーム（送受信）（§16.3）。"""
+    uuid: str
+    connection_url: str          # WebSocket 接続先 URL（ws:// / wss://）
+    direction: Literal["sent", "received"]
+    timestamp: float
+    payload: str
+    opcode: Literal["text", "binary"]
+
+
+class NetworkRequest(BaseModel):
+    ...  # 既存フィールド（§7）はそのまま維持し、以下を追加
+    timing: TimingInfo | None = None
+    failure: FailureInfo | None = None
+```
+
+`response` と `failure` は排他（通信が `response` イベントに到達したものは `failure=None`、`requestfailed` に到達したものは `response=None`）。バッファに入る時点でどちらか一方は必ず埋まっているため、参照側は「両方 None」のケースを気にしなくてよい。
+
+`CompactNetworkRequest` には `failure_text: str | None` を追加する。`MonitorStatus`（§7）には `redact_enabled: bool` を追加し、現在のセッションレベルのマスク設定（§16.10.1）を `start_monitor` / `update_filter` の戻り値から確認できるようにする。
+
+### 16.2 失敗リクエストの可視化
+
+現行の `on_request_failed`（[monitor.py:172-175](../src/network_monitor_mcp/monitor.py#L172-L175)）は `_pending` から削除するだけで、CORS ブロックや DNS 失敗、中断されたリクエストは LLM から一切見えない。「API が呼ばれているはずなのに結果が見えない」という調査で詰まる原因になるため、可視化する。
+
+- リクエスト段階のフィルタ（URL/method）を通過していたものに限り、`failure` 付きの `NetworkRequest`（`response=None`）としてそのままバッファに追加する。
+- content_type フィルタは response が存在しないため適用しない（判定材料がないので通過扱いにする）。
+- `FilterConfig.include_failed_requests: bool = True` を追加。ノイズが多い環境では明示的にオフにできるようにする。
+
+### 16.3 WebSocket 監視
+
+Playwright は `"request"` / `"response"` に加え `"websocket"` イベントを発火するが、これは `BrowserContext` ではなく **`Page`** に生えている（実装時に Playwright Python の型スタブを確認して確定。当初案の `context.on("websocket")` は誤りだったため修正した）。得られる `WebSocket` オブジェクトが `"framesent"` / `"framereceived"` イベント（payload は text フレームなら `str`、binary フレームなら `bytes`）を持つ。これらを購読し `WebSocketFrame`（§16.1）として専用バッファに貯める。binary フレームは非可逆デコードで内容を破壊しないよう `<binary frame: N bytes>` というプレースホルダに変換し、`opcode="binary"` を付与する。
+
+- 新規ツール `get_recent_websocket_messages(count: int = 10, connection_url_pattern: str | None = None, redact: bool = True)` を追加する。HTTP とはライフサイクル・データ形状が異なりすぎるため、既存の `get_recent_requests` には混ぜず別系統のツールにする。`redact` は §16.10.1 の呼び出しレベル制御（payload が JSON の場合のみ body フィールド名でのマスキング対象になる。フレームに HTTP ヘッダは無いためヘッダマスクは適用外）。
+- フィルタに `FilterConfig.websocket_url_patterns: list[str] | Literal["all"] = "all"` を追加（`url_include_patterns` と同様、正規表現を `connection_url` に対して判定）。
+- WebSocket は 1 接続で大量のフレームが流れうるため、HTTP 用の `max_buffer_size` とは独立に `max_ws_buffer_size`（既定 100、上限 500、`StartMonitorOptions.max_ws_buffer_size` で設定可能）を設ける。
+- `Page` は既存タブ（`context.pages`）走査と、新規タブ捕捉用の `context.on("page", ...)` の両方から attach する（§16.5 の新規 `BrowserContext` にも同じ処理を適用する）。
+
+§16.14-2 は実装時に解決済み: Playwright Python の型スタブ上、`page.on("websocket")` は CDP 接続経由でも新規起動ブラウザ経由でも同じ `Page` インターフェースを介するため、挙動に差は生じない（ユニットテストはフェイクオブジェクトによる配線検証、実 Chrome での最終確認は結合テストで別途行う）。
+
+### 16.4 タイミング情報の付加
+
+`on_response` 内で `request.timing`（`ResourceTiming` 相当の dict）を取得し `TimingInfo` に変換して `pending.timing` に格納する。§16.6 の「遅いリクエスト Top N」は `timing.response_end - timing.start_time` を使う。
+
+> 要検証（§16.14-3）: `request.timing` の全フィールドが `on_response` の時点で確定しているか（`responseEnd` は response 受信直後で埋まらない可能性がある）。
+
+### 16.5 複数タブ／新規ウィンドウ追従
+
+現行の `NetworkMonitor.start()`（[monitor.py:112](../src/network_monitor_mcp/monitor.py#L112)）は `start_monitor` が固定的に選ぶ `browser.contexts[0]` にのみリスナーを張る（§8.1, [server.py:126](../src/network_monitor_mcp/server.py#L126)）。同一 `context` 内の新規タブは既にコンテキストレベルのリスナーで自動捕捉されるが（§5.2-4）、別ウィンドウ（別 `BrowserContext`）は捕捉できない。v2 では以下の方針にする。
+
+1. `start_monitor` 実行時、`browser.contexts` **全件** にリスナーを登録する（1 件目固定をやめる）。`NetworkMonitor` は単一 `context` ではなく `context` の集合（`_context_handlers: dict[BrowserContext, dict[str, Callable]]`）を保持するよう変更する。
+2. 新規 `BrowserContext` の検知は `Browser.on("context", ...)` イベントで行う。Playwright Python の型スタブ上に "Emitted when a new browser context is created." と明記された公開イベントとして存在することを実装時に確認できたため（§16.14-1 は解決）、ポーリングは採用しない。
+3. 消滅した `BrowserContext`（ユーザーがウィンドウを閉じた場合）は `context.on("close", ...)` で検知し、リスナー参照を破棄するのみで、`context.close()` は呼ばない（§5.4 の安全性方針を踏襲）。close 済み `context`/`page` に対する `remove_listener()` が失敗しても監視の停止処理自体は継続させ、警告ログのみ出す（§10 の「監視継続を優先する」方針に準ずる）。
+
+### 16.6 統計サマリツール `get_summary`
+
+引数: `redact: bool = True`（§16.10.1）。既存バッファに対する集計のみで、新規イベント購読は不要。
+
+```python
+{
+  "total_captured": int,
+  "by_status_class": {"2xx": int, "3xx": int, "4xx": int, "5xx": int, "failed": int},
+  "error_rate": float,                              # (4xx+5xx+failed) / total_captured
+  "slowest": [CompactNetworkRequest, ...],          # timing 基準の降順、最大5件（body プレビューは redact に従う）
+  "recent_failures": [CompactNetworkRequest, ...],  # failure を持つもの最大5件
+  "time_range": {"first": float, "last": float},
+}
+```
+
+バッファが大きくなった際、`get_recent_requests` を何度も呼ばせるより低コストで全体像を掴めるようにする狙い。
+
+### 16.7 全文検索ツール `search_requests`
+
+```python
+async def search_requests(
+    query: str,
+    fields: list[Literal["url", "request_body", "response_body"]] = ["url", "request_body", "response_body"],
+    regex: bool = False,
+    count: int = 10,
+    redact: bool = True,
+) -> dict: ...
+```
+
+- `regex=False`（既定）は大小無視の部分一致、`regex=True` は `re.search`。不正な正規表現は `ToolError`。
+- ヒットした `CompactNetworkRequest` に `matched_field` と、ヒット箇所前後 100 文字程度の `snippet` を付与して返す。
+- 検索は `apply_redaction`（§16.10.2）適用後の文字列に対して行う。`effective_redact=True`（セッション・呼び出し両レベルとも有効）の場合、マスクされた値の中身は検索でも取得できない（「マスクされている」という事実にはヒットしうるが、元の値には到達できない）。`redact=False` を明示すれば生の値を対象に検索できる。
+
+### 16.8 ステータスコードフィルタ
+
+`FilterConfig.status_codes: list[int] | None = None` を追加する。既存の `should_include_by_content_type`（[monitor.py:48](../src/network_monitor_mcp/monitor.py#L48)）と同じ response 段階のタイミングで判定する `should_include_by_status` を新設し、両方を通過したものだけバッファに入れる。`None`（既定）は無制限で、既存動作と完全に後方互換。
+
+### 16.9 HAR エクスポート `export_har`
+
+```python
+async def export_har(
+    path: str | None = None,   # None ならファイルに書かず HAR JSON を文字列で返す
+    redact: bool = True,       # §16.10.1: このレスポンス（または書き出すファイル）にのみ適用
+) -> dict:                     # {"format": "har", "entry_count": int, "path": str | None, "har": dict | None}
+    ...
+```
+
+- バッファ内の `NetworkRequest` を [HAR 1.2](http://www.softwareishard.com/blog/har-12-spec/) の `log.entries[]` に変換する（`startedDateTime`, `time`, `request`, `response`, `timings`）。
+- `timing`（§16.4）があれば HAR の `timings` にマッピングし、無ければ HAR 仕様上「計測不可」を表す `-1` を使う。
+- `path` 未指定時は HAR JSON をそのまま返すが、バッファが大きいとレスポンスも大きくなるため、tool description で `path` 指定（ファイル書き出し）を推奨する旨を明記する。
+- WebSocket フレーム（§16.3）は HAR 1.2 の標準スキーマで表現できないため対象外とする（非標準の `_webSocketMessages` 拡張は仕様外なので出さない。将来 HAR 1.3 策定を待つ）。
+
+### 16.10 機密情報の自動マスキング（既定 ON、二段階でオフ可能）
+
+現行実装は `headers` / `body` を（`include_headers` による制御はあるものの）ほぼ生のまま LLM に返す。`Authorization` ヘッダや `Set-Cookie`、JSON body 中の `password` / `token` がそのまま会話コンテキストに乗り得るのは、observe-only ツールとして見落とされやすい安全性のギャップである。v2 では**既定でマスクする**方針に変更する。
+
+```python
+class RedactionConfig(BaseModel):
+    enabled: bool = True
+    header_names: list[str] = [
+        "authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key",
+    ]
+    body_field_names: list[str] = [
+        "password", "token", "access_token", "refresh_token", "secret", "api_key",
+        "authorization", "client_secret",
+    ]
+    mask: str = "***REDACTED***"
+```
+
+- ヘッダ名は大小無視で完全一致、body フィールド名は JSON としてパースできた場合のみキー名で完全一致判定する（バイナリ／`multipart/form-data` など JSON でない body まではマスキングを頑張らない。§16.14-4 の既知の制約）。
+- `include_headers=True` はヘッダそのものを含めるかどうかの制御であり、マスクする/しないとは独立した軸として扱う（値を出す場合でもマスク要否は下記の二段階判定に従う）。
+
+#### 16.10.1 二段階の ON/OFF（セッションレベル × 呼び出しレベル）
+
+マスクの有効・無効は次の 2 箇所で指定でき、**どちらか一方でも「無効化」が指定されていればマスクしない**（AND 合成＝無効化は OR）。
+
+| レベル | 指定方法 | 既定値 | 反映範囲 |
+|---|---|---|---|
+| セッションレベル（MCP サーバ起動時） | `StartMonitorOptions.redact.enabled`。settings.json（§7.1）の既定値、または `start_monitor` 引数で上書き | `True` | 監視セッション全体（`stop_monitor` されるまで）。§16.11 の永続化にも適用される |
+| 呼び出しレベル（ツール利用時） | 参照系ツール（下記）の引数 `redact: bool = True` | `True` | そのツール呼び出し 1 回のレスポンスのみ |
+
+```python
+effective_redact = session.redact.enabled and call.redact
+```
+
+`redact` 引数を追加するツール: `get_recent_requests` / `get_request_detail` / `get_recent_websocket_messages` / `get_summary` / `search_requests` / `export_har`。いずれも既定値 `True`（＝マスクする）で、呼び出し時に `redact=False` を渡すとそのレスポンスに限りマスクを無効化できる。
+
+#### 16.10.2 適用タイミング（読み取り時）
+
+`RedactionConfig` を呼び出しごとに変えられるようにするため、v1 素案（バッファ格納時にマスクして平文を残さない案）から変更し、**バッファには常に生の値を保持し、各ツールがレスポンスを組み立てる直前に `apply_redaction(request, effective_redact)` を適用する**方式にする。
+
+- ヘルパー関数 `apply_redaction(request: NetworkRequest, mask: bool, config: RedactionConfig) -> NetworkRequest` を新設し、`mask=True` のときだけ該当ヘッダ/body フィールドを `"***REDACTED*** (N chars)"`（値の長さのみ残す）に置き換えたコピーを返す。`mask=False` はそのまま複製を返す。
+- §16.7 `search_requests` は `apply_redaction` 適用後の文字列に対して検索する（`effective_redact=True` の呼び出しでは、マスクされた値の中身は検索でも取得できない）。
+- §16.9 `export_har` / §16.11 の永続化も同じヘルパーを使うが、**永続化（JSONL 追記）はセッションレベルの `redact.enabled` のみを使う**（§16.11 参照。呼び出しレベルの `redact` はその場のレスポンスにしか影響しない）。
+
+#### 16.10.3 注意（信頼境界としての限界）
+
+呼び出しレベルの `redact=False` は、ツール呼び出しを発行する主体（多くの場合 LLM 自身）が指定できるため、セッションレベルで `enabled=True` にしていても、個々の呼び出しで容易に無効化できてしまう。これは今回の要件（どちらか一方の無効化で足りる）どおりの仕様であり、**「LLM に対して機密情報を絶対に見せない」ことを機械的に強制する仕組みではなく、既定で漏らさないためのセーフガード**という位置付けである点を利用者側で認識しておく必要がある（本当に強制したい場合は `header_names` / `body_field_names` に対応するフィールド自体を監視対象から外す、あるいは §16.13 で対象外としているモック/インターセプト方式で当該ヘッダを送らせない、といった別の手段が必要）。
+
+### 16.11 バッファのファイル永続化（JSONL）
+
+`StartMonitorOptions.persist_path: str | None = None` を追加する。指定時、バッファへの追加と同じタイミングで同一レコードを JSON Lines として追記書き込みする（`asyncio.to_thread` でブロッキング I/O をイベントループから逃がす。§10 の協調動作方針を踏襲）。
+
+- 書き込み時のマスク要否は**セッションレベルの `redact.enabled`（§16.10.1）のみ**で判定する（永続化はイベント駆動でありツール呼び出しのコンテキストを持たないため、呼び出しレベルの `redact` 引数は影響しない）。`redact.enabled=True`（既定）ならマスク済みレコードのみを書き込み、生の秘密情報はディスクに残さない。`redact.enabled=False` を明示したセッションでは、生のレコードがそのまま書き込まれる点に注意する。
+- 追記のみで削除・ローテーションはしない（v2 スコープ外。必要なら運用側で外部ログローテートツールに任せる）。
+- `stop_monitor` 時にファイルハンドルをクローズする。
+- メモリ上のバッファ（`max_buffer_size` 件のリングバッファ）とは独立した「全件アーカイブ」という位置付け。`get_recent_requests` 等の参照系ツールは引き続きメモリバッファのみを見る（ファイルは事後解析・他ツールでの参照用であり、本 MCP 自身が読み返すことはしない）。
+
+### 16.12 ツール一覧（v2 更新後）
+
+| ツール | 状態 | 概要 |
+|---|---|---|
+| `start_monitor` | 変更 | 全 `BrowserContext` を対象化（§16.5）、`persist_path` / `redact`（セッションレベル、§16.10.1）オプション追加 |
+| `update_filter` | 変更 | `status_codes` / `websocket_url_patterns` / `include_failed_requests` 追加 |
+| `stop_monitor` | 変更 | 永続化ファイルのクローズを追加 |
+| `get_recent_requests` | 変更 | `failure_text` を含むよう拡張。引数 `redact: bool = True`（呼び出しレベル、§16.10.1）追加 |
+| `get_request_detail` | 変更 | `timing` を含むよう拡張。引数 `redact: bool = True` 追加（マスク仕様は §16.10） |
+| `get_recent_websocket_messages` | 新規 | §16.3（`redact` 引数あり） |
+| `get_summary` | 新規 | §16.6（`redact` 引数あり） |
+| `search_requests` | 新規 | §16.7（`redact` 引数あり） |
+| `export_har` | 新規 | §16.9（`redact` 引数あり） |
+
+### 16.13 スコープ外（§11 の更新）
+
+§11 で v1 の将来課題としていた「新規 `BrowserContext` への追従」は §16.5 で対応し、v2 のスコープに取り込む。それ以外の v1 スコープ外項目は v2 でも引き続き対象外とする。加えて、以下も v2 のスコープ外として明記する。
+
+- リクエストのモック・書き換え（`page.route()` によるインターセプト）。observe-only という設計方針（§1）と根本的に衝突するため、必要になれば別ツールとして切り出す（本ツールに混在させない）。
+- WebSocket フレームの HAR への含有（§16.9 に記載の通り仕様上不可）。
+- JSONL 永続化ファイルのローテーション・自動削除（§16.11）。
+
+### 16.14 オープン事項（実装前に要確認）
+
+1. ~~§16.5: Playwright Python の `Browser` に、新規 `BrowserContext` 生成を通知する公開イベントが存在するか。~~ **解決**: `Browser.on("context", ...)` が存在する（型スタブで "Emitted when a new browser context is created." と確認）。ポーリング方式は不採用。
+2. ~~§16.3: `connect_over_cdp()` で接続した既存 Chrome において `context.on("websocket")` が新規起動ブラウザと同様に発火するか。~~ **解決（ただし前提が誤りだったため修正）**: `websocket` イベントは `BrowserContext` ではなく `Page` に生える（`page.on("websocket")`）。§16.3 の記述を修正済み。
+3. §16.4: `request.timing` の全フィールドが `on_response` の時点（`await response.text()` 呼び出し前後）で確定しているか。**部分解決**: Playwright の docstring に "Most of the timing values become available upon the response, `responseEnd` becomes available when request finishes" とあり、`responseEnd` は `on_response` 時点では未確定（`-1`）のままになりうることが分かった。`TimingInfo` はこれを許容する設計（§16.1）のため実装変更は不要だが、`get_summary` の「遅いリクエスト」判定は `timing` が未確定の場合 `response_timestamp - timestamp` にフォールバックする（§16.6 実装で対応済み）。
+4. §16.10: body の JSON パースに失敗するケース（`multipart/form-data` 等）でのフィールド名マスキングをどこまでやるか。v2 初期実装は JSON body のみ対応とし、multipart は将来課題とする（未解決、現状のまま）。
+
+## 17. v2 実装順序（フェーズ分け）
+
+依存関係とリスクを踏まえ、次の順序を推奨する。
+
+1. **フェーズ1（安全性最優先）**: §16.10 機密情報マスキング。既存ツールの挙動を変えるだけで新規ツールが不要な一方、最もリスクが高い項目のため他のすべてより先に入れる。
+2. **フェーズ2（低リスクな機能追加）**: §16.8 ステータスコードフィルタ、§16.2 失敗リクエストの可視化、§16.4 タイミング情報。いずれも既存のイベント購読の延長で完結し、新規リスナー種別を増やさない。
+3. **フェーズ3（参照系ツール追加）**: §16.6 `get_summary`、§16.7 `search_requests`。新規イベント購読は不要で、既存バッファに対する読み取り専用ロジックのみ。
+4. **フェーズ4（新規イベント購読）**: §16.3 WebSocket 監視、§16.5 複数コンテキスト追従。実装済み（§16.14 のオープン事項 1, 2 は実装時に解決）。
+5. **フェーズ5（永続化・外部連携）**: §16.9 HAR エクスポート、§16.11 JSONL 永続化。他項目に依存せず単独で完結するため優先度は最後でよい。

@@ -3,7 +3,7 @@
     "network-monitor": {
       "command": "uv",
       "args": ["run", "network-monitor-mcp-py"],
-      "cwd": "/Volumes/Data/git/network-monitor-mcp-py"
+      "cwd": "/Volumes/Data/git/network-monitor-mcp"
     },
     "playwright": {
       "command": "npx",
