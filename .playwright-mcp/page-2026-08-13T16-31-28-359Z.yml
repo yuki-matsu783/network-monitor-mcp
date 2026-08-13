@@ -1,0 +1,39 @@
+- main [ref=e4]:
+  - generic [ref=e9]:
+    - navigation "サイド ナビゲーション" [ref=e10]:
+      - generic [ref=e13]:
+        - generic [ref=e14]:
+          - navigation "メインの操作メニュー" [ref=e15]:
+            - generic [ref=e18]:
+              - link "チャットを新規作成" [disabled]:
+                - /url: /app
+                - generic:
+                  - img: gemini_chat
+            - link "チャットを検索" [ref=e22] [cursor=pointer]:
+              - /url: /search
+              - img [ref=e24]: search
+          - navigation "その他の操作メニュー" [ref=e26]:
+            - link "画像" [ref=e30] [cursor=pointer]:
+              - /url: /images
+              - img [ref=e32]: image_create
+            - link "ライブラリ" [ref=e37] [cursor=pointer]:
+              - /url: library
+              - img [ref=e39]: library
+        - group [ref=e41]:
+          - generic [ref=e43]:
+            - link "Google アカウント" [ref=e44] [cursor=pointer]:
+              - /url: https://accounts.google.com/SignOutOptions?continue=https://gemini.google.com
+            - button "設定" [ref=e50] [cursor=pointer]:
+              - img [ref=e52]: settings
+    - generic [ref=e59]:
+      - heading "Gemini との会話" [level=1] [ref=e61]
+      - group [ref=e73]:
+        - generic [ref=e76]:
+          - textbox "Gemini へのプロンプトを入力" [active] [ref=e82]:
+            - text: Gemini に相談
+            - paragraph [ref=e83]
+          - generic [ref=e84]:
+            - button "ファイルを追加" [disabled]:
+              - img: add_2
+          - button "音声入力 (⌘⇧D)" [ref=e91] [cursor=pointer]:
+            - img [ref=e93]: mic

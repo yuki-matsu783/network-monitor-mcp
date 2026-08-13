@@ -1,0 +1,83 @@
+- generic [ref=e1]:
+  - main [ref=e4]:
+    - button "サイドバーを開く" [ref=e98] [cursor=pointer]:
+      - generic [ref=e99]: side_nav_expand
+    - generic [ref=e7]:
+      - link "アップグレード" [ref=e106]:
+        - generic [ref=e107]:
+          - img [ref=e108]: spark
+          - generic [ref=e109]: アップグレード
+      - generic [ref=e112]:
+        - generic: play_arrow
+        - button "会話アクションのメニューを開く" [ref=e159] [cursor=pointer]:
+          - img [ref=e161]: more_vert
+    - generic [ref=e9]:
+      - navigation "サイド ナビゲーション" [ref=e10]:
+        - generic [ref=e13]:
+          - generic [ref=e14]:
+            - navigation "メインの操作メニュー" [ref=e15]:
+              - link "チャットを新規作成" [ref=e123] [cursor=pointer]:
+                - /url: /app
+                - img [ref=e125]: gemini_chat
+              - link "チャットを検索" [ref=e22] [cursor=pointer]:
+                - /url: /search
+                - img [ref=e24]: search
+            - navigation "その他の操作メニュー" [ref=e26]:
+              - link "画像" [ref=e30] [cursor=pointer]:
+                - /url: /images
+                - img [ref=e32]: image_create
+              - link "ライブラリ" [ref=e37] [cursor=pointer]:
+                - /url: library
+                - img [ref=e39]: library
+          - group [ref=e41]:
+            - generic [ref=e43]:
+              - 'link "Google アカウント: 松永雄一郎（aforpay2580@gmail.com）" [ref=e127] [cursor=pointer]':
+                - /url: https://accounts.google.com/SignOutOptions?continue=https://gemini.google.com
+              - button "設定" [ref=e50] [cursor=pointer]:
+                - img [ref=e52]: settings
+      - generic [ref=e59]:
+        - generic [ref=e60]:
+          - heading "Gemini との会話" [level=1] [ref=e61]
+          - generic [ref=e163]:
+            - generic [ref=e167]:
+              - heading "あなたのプロンプト こんにちは、今日の天気について一言だけ教えてください。" [level=2] [ref=e171]:
+                - generic [ref=e172]: あなたのプロンプト
+                - paragraph [ref=e173]: こんにちは、今日の天気について一言だけ教えてください。
+              - generic [ref=e174]:
+                - button "プロンプトをコピー" [ref=e176] [cursor=pointer]:
+                  - img [ref=e178]: copy
+                - button "編集" [ref=e181] [cursor=pointer]:
+                  - img [ref=e183]: edit
+            - generic [ref=e188]:
+              - generic [ref=e191]:
+                - heading "Gemini の回答" [level=2] [ref=e192]
+                - paragraph [ref=e197]: こんにちは！今日の東京（目黒区周辺）は雨が降りやすく不安定なお天気ですので、外出の際は雨具をお持ちください。
+              - generic [ref=e201]:
+                - button "良い回答" [ref=e204] [cursor=pointer]:
+                  - img [ref=e206]: thumb_up
+                - button "悪い回答" [ref=e210] [cursor=pointer]:
+                  - img [ref=e212]: thumb_down
+                - button "やり直す" [ref=e217] [cursor=pointer]:
+                  - img [ref=e219]: refresh
+                - button "コピー" [ref=e223] [cursor=pointer]:
+                  - img [ref=e225]: copy
+                - button "他のオプションを表示" [ref=e231] [cursor=pointer]:
+                  - img [ref=e233]: more_horiz
+        - generic [ref=e72]:
+          - group [ref=e73]:
+            - generic [ref=e76]:
+              - textbox "Gemini へのプロンプトを入力" [active] [ref=e82]:
+                - text: Gemini に相談
+                - paragraph [ref=e235]
+              - button "アップロードとツール" [ref=e139] [cursor=pointer]:
+                - img [ref=e141]: plus
+              - generic [ref=e85]:
+                - group [ref=e145]:
+                  - 'button "モード選択ツールを開く（現在のモデル: Flash）" [ref=e146]':
+                    - generic [ref=e148]:
+                      - generic [ref=e149]: Flash
+                      - img [ref=e151]: keyboard_arrow_down
+                - button "音声入力 (⌘⇧D)" [ref=e91] [cursor=pointer]:
+                  - img [ref=e93]: mic
+          - paragraph [ref=e236]: Gemini は AI であり、間違えることがあります。
+  - generic [ref=e95]: ウェブを検索しています

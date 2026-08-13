@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "network-monitor": {
+      "command": "uv",
+      "args": ["run", "network-monitor-mcp-py"],
+      "cwd": "/Volumes/Data/git/network-monitor-mcp-py"
+    },
+    "playwright": {
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest", "--cdp-endpoint", "http://localhost:9222"]
+    }
+  }
+}
