@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sys
+import threading
 import time
 import uuid
 from collections import deque
@@ -36,9 +37,30 @@ from network_monitor_mcp.models import (
     TimingInfo,
     WebSocketFrame,
 )
-from network_monitor_mcp.redaction import apply_redaction
+from network_monitor_mcp.redaction import apply_redaction, apply_websocket_redaction
 
 DEFAULT_MAX_WS_BUFFER_SIZE = 100
+
+
+def _matches_any_pattern(text: str, patterns: list[str], *, warn_label: str) -> bool:
+    """`patterns` のいずれかの正規表現が `text` にマッチするかを判定する共通ヘルパー。
+
+    `should_include_by_url_and_method` の URL 判定と `should_include_websocket` の
+    接続 URL 判定は同じ「正規表現リストを順に試し、不正なパターンは警告して読み飛ばす」
+    形をしていたため、敵対的レビューの指摘（重複ロジックがドリフトする恐れ）を受けて
+    共通化した。
+    """
+    for pattern in patterns:
+        try:
+            if re.search(pattern, text):
+                return True
+        except re.error as exc:
+            print(
+                f"[network-monitor] 不正な{warn_label}パターンをスキップしました: "
+                f"{pattern!r} ({exc})",
+                file=sys.stderr,
+            )
+    return False
 
 
 def should_include_by_url_and_method(
@@ -48,20 +70,10 @@ def should_include_by_url_and_method(
 
     早期に弾いて無駄なイベント処理を避けるため `request` イベント時に呼び出す。
     """
-    if filter_config.url_include_patterns != "all":
-        matched = False
-        for pattern in filter_config.url_include_patterns:
-            try:
-                if re.search(pattern, url):
-                    matched = True
-                    break
-            except re.error as exc:
-                print(
-                    f"[network-monitor] 不正な URL パターンをスキップしました: {pattern!r} ({exc})",
-                    file=sys.stderr,
-                )
-        if not matched:
-            return False
+    if filter_config.url_include_patterns != "all" and not _matches_any_pattern(
+        url, filter_config.url_include_patterns, warn_label="URL "
+    ):
+        return False
 
     return method in filter_config.methods if filter_config.methods else True
 
@@ -102,22 +114,15 @@ def should_include_websocket(connection_url: str, filter_config: FilterConfig) -
     """WebSocket 接続のフィルタ判定（設計ドキュメント §16.3）。
 
     `websocket_url_patterns` が `"all"`（既定）なら無条件で通過する。
+    呼び出しごとに評価する（接続確立時だけでなくフレーム単位で呼ぶことで、
+    `update_filter()` による変更が既に開いている接続にも即時反映されるようにする）。
     """
     if filter_config.websocket_url_patterns == "all":
         return True
 
-    for pattern in filter_config.websocket_url_patterns:
-        try:
-            if re.search(pattern, connection_url):
-                return True
-        except re.error as exc:
-            print(
-                f"[network-monitor] 不正な websocket URL パターンをスキップしました: "
-                f"{pattern!r} ({exc})",
-                file=sys.stderr,
-            )
-
-    return False
+    return _matches_any_pattern(
+        connection_url, filter_config.websocket_url_patterns, warn_label="websocket URL "
+    )
 
 
 def _timing_from_playwright(raw: dict[str, float] | None) -> TimingInfo | None:
@@ -166,13 +171,25 @@ def _try_remove_listener(emitter: object, event: str, handler: Callable) -> None
         )
 
 
+def _request_context(request: Request) -> BrowserContext | None:
+    """`Request` が属する `BrowserContext` を辿る。ページ/フレームが既に破棄されている
+    等の理由で辿れない場合は `None`（呼び出し側は「所属不明」として扱う）。"""
+    try:
+        return request.frame.page.context
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class NetworkMonitor:
     """`Browser` 配下の全 `BrowserContext`（既存分・実行中に増える分の両方）に
     リスナーを登録し、フィルタを通過したリクエスト/WebSocket フレームをバッファに貯める。
 
     リスナーコールバックとツールハンドラは同一の asyncio イベントループ上で
     協調動作するため、`await` を挟まずにバッファを操作する限り明示ロックは不要
-    （設計ドキュメント §10）。
+    （設計ドキュメント §10）。ただし永続化ファイルへの書き込みは `asyncio.to_thread`
+    で別スレッドに逃がしているため、そのファイルオブジェクト自体の open/write/close は
+    `_persist_file_lock`（`threading.Lock`）で保護する（敵対的レビューで指摘された
+    close() と書き込みスレッドの競合を防ぐため）。
 
     複数タブ／新規ウィンドウへの追従（設計ドキュメント §16.5）は `Browser.on("context")`
     イベントで実現する（ローカル Chrome の低頻度な状態変化に対してポーリングを行う
@@ -200,7 +217,8 @@ class NetworkMonitor:
         # `redact_config.enabled` のみで判定する（呼び出しレベルの redact はここに影響しない）。
         self._persist_path: Path | None = None
         self._persist_file: IO[str] | None = None
-        self._redact_config_for_persist: RedactionConfig | None = None
+        self._redact_config_for_persist: RedactionConfig = RedactionConfig()
+        self._persist_file_lock = threading.Lock()
 
     @property
     def is_active(self) -> bool:
@@ -246,6 +264,11 @@ class NetworkMonitor:
     def persist_path(self) -> str | None:
         return str(self._persist_path) if self._persist_path is not None else None
 
+    @property
+    def redact_config_for_persist(self) -> RedactionConfig:
+        """永続化に使われているセッションレベルのマスク設定（テスト・状態確認用）。"""
+        return self._redact_config_for_persist
+
     def start(
         self,
         browser: Browser,
@@ -263,19 +286,22 @@ class NetworkMonitor:
         `persist_path` を指定すると、バッファに追加されるたびに同じレコードを JSON Lines
         として追記する（§16.11）。ファイルが開けない場合（権限不足等）は `OSError` が
         そのまま送出される（呼び出し側の `server.py` で `ToolError` に変換する）。
+        その際 `self._browser` はまだセットしていないため `is_active` は `False` のまま
+        残り、呼び出し側が同じ `browser` に対して安全に `start()` を再試行できる
+        （敵対的レビュー: 以前は `self._browser` を先にセットしていたため、open失敗後は
+        `is_active=True` かつリスナー0件という壊れた状態で固着し、再試行もできなかった）。
         """
         self.stop()
+
+        # 永続化ファイルを開く（失敗しうる処理）は、`self._browser` をセットして
+        # `is_active` を真にする前に行う。
+        self._reconfigure_persistence(persist_path, redact_config or RedactionConfig())
 
         self._buffer = deque(maxlen=max_buffer_size)
         self._ws_buffer = deque(maxlen=max_ws_buffer_size)
         self._filter = filter_config
         self._pending = {}
         self._browser = browser
-
-        if persist_path is not None:
-            self._persist_path = Path(persist_path)
-            self._persist_file = self._persist_path.open("a", encoding="utf-8")
-            self._redact_config_for_persist = redact_config or RedactionConfig()
 
         def on_new_context(context: BrowserContext) -> None:
             self._attach_context(context)
@@ -285,6 +311,61 @@ class NetworkMonitor:
 
         for context in browser.contexts:
             self._attach_context(context)
+
+    def configure(
+        self,
+        filter_config: FilterConfig,
+        max_buffer_size: int,
+        max_ws_buffer_size: int,
+        persist_path: str | None,
+        redact_config: RedactionConfig,
+    ) -> None:
+        """既に `start()` 済みの `browser`/リスナーはそのままに、フィルタ・バッファ上限・
+        永続化・セッションレベルのマスク設定だけを差し替える。
+
+        敵対的レビューの指摘対応: 以前は `start_monitor()` が「同じ browser を監視中なら
+        `NetworkMonitor.start()` を丸ごとスキップする」ガードを持っていたため、その場合
+        `filter`/`max_buffer_size`/`max_ws_buffer_size`/`persist_path` の変更が黙って
+        無視され（`redact` だけがガード外で `NetworkMonitorMCP._redact_config` に反映され
+        `_redact_config_for_persist` と食い違う、という別の指摘にもつながっていた）、
+        呼び出し側は反映されたと誤認しうる状態だった。`start_monitor()` は browser 未変更
+        時に本メソッドを呼ぶことで、リスナーを張り直さずに全設定を確実に同期する。
+        """
+        self._reconfigure_persistence(persist_path, redact_config)
+        self._filter = filter_config
+
+        if self._buffer.maxlen != max_buffer_size:
+            self._buffer = deque(self._buffer, maxlen=max_buffer_size)
+        if self._ws_buffer.maxlen != max_ws_buffer_size:
+            self._ws_buffer = deque(self._ws_buffer, maxlen=max_ws_buffer_size)
+
+    def _reconfigure_persistence(
+        self, persist_path: str | None, redact_config: RedactionConfig
+    ) -> None:
+        """`persist_path`/`redact_config` を現在の状態に同期する。`start()` と
+        `configure()` の共通処理（§16.11 まわりの重複を避けるため切り出した）。
+
+        パスが変わっていなければファイルは開き直さず、マスク設定のみ更新する。
+        """
+        new_path = Path(persist_path) if persist_path is not None else None
+
+        if new_path == self._persist_path:
+            self._redact_config_for_persist = redact_config
+            return
+
+        self._close_persist_file()
+        self._redact_config_for_persist = redact_config
+
+        if new_path is not None:
+            # ここで OSError が送出されうる。呼び出し側（start_monitor）で ToolError に
+            # 変換される。この時点では self._persist_path は更新しない
+            # （open 失敗時に「永続化中」だと誤認させないため）。
+            persist_file = new_path.open("a", encoding="utf-8")
+            with self._persist_file_lock:
+                self._persist_file = persist_file
+            self._persist_path = new_path
+        else:
+            self._persist_path = None
 
     def _attach_context(self, context: BrowserContext) -> None:
         if context in self._context_handlers:
@@ -392,14 +473,23 @@ class NetworkMonitor:
 
         `context.close()` は本ツールからは絶対に呼ばない（§5.4）。ここではあくまで
         既に閉じられた `context` に対する参照・リスナー登録の後始末のみ行う。
+        `stop()` と同じ後始末（page の websocket リスナー解除・`_pending` の解放）を
+        this context 分だけ行う（敵対的レビュー: 以前は `_page_handlers` からの削除のみで
+        `remove_listener` を呼んでおらず、`stop()` と非対称だった）。
         """
         handlers = self._context_handlers.pop(context, None)
         if handlers is not None:
             for event, handler in handlers.items():
                 _try_remove_listener(context, event, handler)
 
-        for page in [p for p, _ in self._page_handlers.items() if p.context is context]:
-            self._page_handlers.pop(page, None)
+        for page in [p for p in self._page_handlers if p.context is context]:
+            handler = self._page_handlers.pop(page, None)
+            if handler is not None:
+                _try_remove_listener(page, "websocket", handler)
+
+        stale_requests = [r for r in self._pending if _request_context(r) is context]
+        for request in stale_requests:
+            self._pending.pop(request, None)
 
     def _attach_page(self, page: Page) -> None:
         if page in self._page_handlers:
@@ -408,18 +498,26 @@ class NetworkMonitor:
         def on_websocket(ws: WebSocket) -> None:
             self._attach_websocket(ws)
 
+        def on_page_close(_closed_page: Page) -> None:
+            # 個々のタブが閉じられた場合（親 context は開いたまま）の後始末。
+            # ページ自体が閉じているため remove_listener は不要（Playwright 側で
+            # 当該 Page への参照は破棄される）。ここでは _page_handlers の無制限な
+            # 増加を防ぐことが目的（敵対的レビューで指摘されたリーク対応）。
+            self._page_handlers.pop(page, None)
+
         page.on("websocket", on_websocket)
+        page.on("close", on_page_close)
         self._page_handlers[page] = on_websocket
 
     def _attach_websocket(self, ws: WebSocket) -> None:
-        if not should_include_websocket(ws.url, self._filter):
-            return
+        # フィルタ判定はここでは行わない。`update_filter()` による変更を既存接続にも
+        # 即時反映させるため、フレーム単位（_record_ws_frame）で毎回評価する
+        # （敵対的レビュー: 接続確立時の一度きりの判定だと update_filter が効かなかった）。
+        async def on_frame_sent(payload: bytes | str) -> None:
+            await self._record_ws_frame(ws, "sent", payload)
 
-        def on_frame_sent(payload: bytes | str) -> None:
-            self._record_ws_frame(ws, "sent", payload)
-
-        def on_frame_received(payload: bytes | str) -> None:
-            self._record_ws_frame(ws, "received", payload)
+        async def on_frame_received(payload: bytes | str) -> None:
+            await self._record_ws_frame(ws, "received", payload)
 
         ws.on("framesent", on_frame_sent)
         ws.on("framereceived", on_frame_received)
@@ -427,20 +525,23 @@ class NetworkMonitor:
         # Playwright 側で当該オブジェクトへの参照が失われるため、stop() 時点で
         # 既にクローズ済みの WebSocket まで個別に後始末する実害はないと判断した。
 
-    def _record_ws_frame(
+    async def _record_ws_frame(
         self, ws: WebSocket, direction: Literal["sent", "received"], payload: bytes | str
     ) -> None:
+        if not should_include_websocket(ws.url, self._filter):
+            return
+
         text, opcode = _frame_payload_to_str(payload)
-        self._ws_buffer.append(
-            WebSocketFrame(
-                uuid=str(uuid.uuid4()),
-                connection_url=ws.url,
-                direction=direction,
-                timestamp=time.time(),
-                payload=text,
-                opcode=opcode,
-            )
+        frame = WebSocketFrame(
+            uuid=str(uuid.uuid4()),
+            connection_url=ws.url,
+            direction=direction,
+            timestamp=time.time(),
+            payload=text,
+            opcode=opcode,
         )
+        self._ws_buffer.append(frame)
+        await self._persist_ws_frame_if_needed(frame)
 
     async def _persist_if_needed(self, request: NetworkRequest) -> None:
         """`persist_path` が指定されているセッションでのみ JSONL に 1 行追記する（§16.11）。
@@ -448,15 +549,25 @@ class NetworkMonitor:
         マスクはセッションレベルの `redact_config.enabled` のみで判定する（呼び出し
         レベルの `redact` 引数はツール応答にしか影響せず、永続化には影響しない）。
         """
+        masked = apply_redaction(
+            request, self._redact_config_for_persist.enabled, self._redact_config_for_persist
+        )
+        await self._persist_line(masked.model_dump_json())
+
+    async def _persist_ws_frame_if_needed(self, frame: WebSocketFrame) -> None:
+        """WebSocket フレーム版の `_persist_if_needed`（敵対的レビュー: 以前は HTTP のみ
+        永続化され WebSocket フレームは JSONL に一切書かれていなかった）。"""
+        masked = apply_websocket_redaction(
+            frame, self._redact_config_for_persist.enabled, self._redact_config_for_persist
+        )
+        await self._persist_line(masked.model_dump_json())
+
+    async def _persist_line(self, line: str) -> None:
         if self._persist_file is None:
             return
 
-        config = self._redact_config_for_persist or RedactionConfig()
-        masked = apply_redaction(request, config.enabled, config)
-        line = masked.model_dump_json() + "\n"
-
         try:
-            await asyncio.to_thread(self._append_persist_line, line)
+            await asyncio.to_thread(self._append_persist_line, line + "\n")
         except Exception as exc:  # noqa: BLE001 - 永続化失敗は監視継続のため握りつぶす（§10）
             print(
                 f"[network-monitor] 永続化ファイルへの書き込みに失敗しました（無視して継続します）: {exc}",
@@ -464,10 +575,27 @@ class NetworkMonitor:
             )
 
     def _append_persist_line(self, line: str) -> None:
-        if self._persist_file is None:
-            return
-        self._persist_file.write(line)
-        self._persist_file.flush()
+        """別スレッドから呼ばれる。`_persist_file_lock` で `_close_persist_file()` との
+        競合を防ぐ（敵対的レビュー: 以前はロックが無く、`stop()` の close() と
+        このメソッドの write()/flush() が同時に走ると `ValueError: I/O operation on
+        closed file` が発生しレコードが無警告で欠落しうった）。"""
+        with self._persist_file_lock:
+            if self._persist_file is None:
+                return
+            self._persist_file.write(line)
+            self._persist_file.flush()
+
+    def _close_persist_file(self) -> None:
+        with self._persist_file_lock:
+            if self._persist_file is not None:
+                try:
+                    self._persist_file.close()
+                except OSError as exc:
+                    print(
+                        f"[network-monitor] 永続化ファイルのクローズに失敗しました: {exc}",
+                        file=sys.stderr,
+                    )
+            self._persist_file = None
 
     def update_filter(self, filter_config: FilterConfig) -> None:
         """フィルタ設定を差し替え、バッファをクリアする（再接続・リスナー再登録は不要）。"""
@@ -494,14 +622,6 @@ class NetworkMonitor:
         self._on_new_context = None
         self._pending.clear()
 
-        if self._persist_file is not None:
-            try:
-                self._persist_file.close()
-            except OSError as exc:
-                print(
-                    f"[network-monitor] 永続化ファイルのクローズに失敗しました: {exc}",
-                    file=sys.stderr,
-                )
-        self._persist_file = None
+        self._close_persist_file()
         self._persist_path = None
-        self._redact_config_for_persist = None
+        self._redact_config_for_persist = RedactionConfig()

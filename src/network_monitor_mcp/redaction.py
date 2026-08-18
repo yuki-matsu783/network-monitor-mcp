@@ -51,7 +51,12 @@ def apply_websocket_redaction(
     masked_payload = _mask_body(redacted.payload, config)
     # payload は非 Optional（str）なので _mask_body の入力も非 None であり、
     # 戻り値も常に str になる（None になるのは入力が None のときのみ）。
-    redacted.payload = masked_payload if masked_payload is not None else redacted.payload
+    # 敵対的レビュー対応: 以前はこの不変条件を「else redacted.payload」という
+    # 到達不能フォールバックで表現していたが、_mask_body の契約が将来変わった場合に
+    # 未マスクの生 payload へ静かにフォールバックしてしまう危険があった。契約違反は
+    # 例外として顕在化させる。
+    assert masked_payload is not None, "_mask_body(str, ...) は None を返さない契約"
+    redacted.payload = masked_payload
     return redacted
 
 

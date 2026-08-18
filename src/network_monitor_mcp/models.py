@@ -156,6 +156,27 @@ class NetworkRequest(BaseModel):
     failure: FailureInfo | None = None
 
 
+def request_duration_ms(request: NetworkRequest) -> float | None:
+    """リクエストの所要時間（ミリ秒）を算出する。
+
+    `timing`（`response_end`/`start_time` とも確定している場合）を優先し、
+    確定していない場合（§16.14-3）は `response_timestamp - timestamp`（秒→ミリ秒換算）
+    にフォールバックする。どちらも無ければ `None`（未完了・算出不能）を返す。
+
+    `export_har`（har.py の `time` フィールド）と `get_summary`（§16.6 の「遅いリクエスト」
+    判定）の両方で使う共通ロジック。敵対的レビューで指摘された、この 2 箇所が別々に
+    「所要時間」を再実装して乖離していた重複を解消するために切り出した。
+    """
+    timing = request.timing
+    if timing is not None and timing.response_end >= 0 and timing.start_time >= 0:
+        return timing.response_end - timing.start_time
+
+    if request.response_timestamp is not None:
+        return (request.response_timestamp - request.timestamp) * 1000.0
+
+    return None
+
+
 class CompactNetworkRequest(BaseModel):
     """`get_recent_requests` が返す簡易表示用（512B プレビュー付き）。"""
 

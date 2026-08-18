@@ -21,6 +21,7 @@ from network_monitor_mcp.models import (
     NetworkRequest,
     RedactionConfig,
     StartMonitorOptions,
+    request_duration_ms,
 )
 from network_monitor_mcp.monitor import NetworkMonitor
 from network_monitor_mcp.redaction import apply_redaction, apply_websocket_redaction
@@ -165,10 +166,13 @@ class NetworkMonitorMCP:
     ) -> dict[str, Any]:
         """既存 Chrome の CDP に接続し、ネットワーク監視を開始する。
 
-        既に同じ Chrome (browser) を監視中の場合は多重登録せず現在の状態を再利用する。
-        `cdp_port` を切り替えて呼び出された場合は、新しい接続先に対して監視を張り直す
-        （§8.1）。接続時点で開いている全 `BrowserContext`（別ウィンドウ含む）に加え、
-        以後増える新規 `BrowserContext` にも自動的に追従する（§16.5）。
+        既に同じ Chrome (browser) を監視中の場合はリスナーを張り直さず、
+        `filter`/`max_buffer_size`/`max_ws_buffer_size`/`persist_path`/`redact` の
+        変更だけを `NetworkMonitor.configure()` で同期する（敵対的レビュー対応: 以前は
+        このケースで一切の設定変更が黙って無視されていた）。`cdp_port` を切り替えて
+        呼び出された場合は、新しい接続先に対して監視を張り直す（§8.1）。接続時点で
+        開いている全 `BrowserContext`（別ウィンドウ含む）に加え、以後増える新規
+        `BrowserContext` にも自動的に追従する（§16.5）。
 
         `redact` はセッションレベルのマスク設定（§16.10.1）。省略時は settings.json /
         組み込みデフォルトの `RedactionConfig`（既定でマスク有効）を使う。
@@ -192,7 +196,7 @@ class NetworkMonitorMCP:
             cdp_port if cdp_port is not None else self._defaults.cdp_port
         )
         resolved_filter = filter if filter is not None else self._defaults.filter
-        self._redact_config = redact if redact is not None else self._defaults.redact
+        resolved_redact = redact if redact is not None else self._defaults.redact
         resolved_persist_path = (
             persist_path if persist_path is not None else self._defaults.persist_path
         )
@@ -208,20 +212,33 @@ class NetworkMonitorMCP:
                 "Chrome でタブを 1 つ以上開いてから再実行してください。"
             )
 
-        if not self._monitor.is_active or self._monitor.browser is not browser:
-            try:
+        try:
+            if not self._monitor.is_active or self._monitor.browser is not browser:
                 self._monitor.start(
                     browser,
                     resolved_filter,
                     resolved_max_buffer_size,
                     resolved_max_ws_buffer_size,
                     persist_path=resolved_persist_path,
-                    redact_config=self._redact_config,
+                    redact_config=resolved_redact,
                 )
-            except OSError as exc:
-                raise ToolError(
-                    f"永続化ファイルを開けませんでした: {resolved_persist_path!r} ({exc})"
-                ) from exc
+            else:
+                self._monitor.configure(
+                    resolved_filter,
+                    resolved_max_buffer_size,
+                    resolved_max_ws_buffer_size,
+                    resolved_persist_path,
+                    resolved_redact,
+                )
+        except OSError as exc:
+            raise ToolError(
+                f"永続化ファイルを開けませんでした: {resolved_persist_path!r} ({exc})"
+            ) from exc
+
+        # self._redact_config は監視の開始/設定同期が成功した後にのみ更新する
+        # （敵対的レビュー対応: 以前は CDP 接続を試みる前に更新していたため、接続失敗や
+        # 永続化ファイルのオープン失敗時にも副作用だけが残ってしまっていた）。
+        self._redact_config = resolved_redact
 
         return self._status("started")
 
@@ -255,13 +272,10 @@ class NetworkMonitorMCP:
         # 現状は効果を持たない（参考実装の TS 版でも同様に未使用）。
         del include_headers
 
-        effective_redact = self._redact_config.enabled and redact
+        effective_redact = self._effective_redact(redact)
         buffer = self._monitor.buffer
         ordered = sorted(buffer, key=lambda r: r.timestamp, reverse=True)[:count]
-        masked = [
-            apply_redaction(r, effective_redact, self._redact_config) for r in ordered
-        ]
-        requests = [_to_compact(r).model_dump(exclude_none=True) for r in masked]
+        requests = [self._to_compact_dict(r, effective_redact) for r in ordered]
 
         return {
             "total_captured": len(buffer),
@@ -286,8 +300,7 @@ class NetworkMonitorMCP:
                 "current buffer"
             )
 
-        effective_redact = self._redact_config.enabled and redact
-        detail = apply_redaction(match, effective_redact, self._redact_config)
+        detail = apply_redaction(match, self._effective_redact(redact), self._redact_config)
 
         if not include_headers:
             detail.headers = None
@@ -307,8 +320,9 @@ class NetworkMonitorMCP:
         redact: bool = True,
     ) -> dict[str, Any]:
         """直近の WebSocket フレームを timestamp 降順で最大 `count` 件返す（§16.3）。"""
-        effective_redact = self._redact_config.enabled and redact
+        effective_redact = self._effective_redact(redact)
         buffer = self._monitor.ws_buffer
+        total_captured = len(buffer)
 
         if connection_url_pattern is not None:
             try:
@@ -326,7 +340,7 @@ class NetworkMonitorMCP:
         ]
 
         return {
-            "total_captured": len(self._monitor.ws_buffer),
+            "total_captured": total_captured,
             "showing": len(masked),
             "messages": [f.model_dump() for f in masked],
         }
@@ -334,7 +348,7 @@ class NetworkMonitorMCP:
     async def get_summary(self, redact: bool = True) -> dict[str, Any]:
         """バッファの集計サマリを返す（§16.6）。新規イベント購読は行わず、既存バッファに
         対する読み取り専用の集計のみ。"""
-        effective_redact = self._redact_config.enabled and redact
+        effective_redact = self._effective_redact(redact)
         buffer = self._monitor.buffer
         total = len(buffer)
 
@@ -353,8 +367,13 @@ class NetworkMonitorMCP:
         )
         error_rate = (error_count / total) if total else 0.0
 
-        timed = [r for r in buffer if _duration_seconds(r) is not None]
-        slowest = sorted(timed, key=_duration_seconds, reverse=True)[:SUMMARY_TOP_N]  # type: ignore[arg-type]
+        # duration は一度だけ計算し、(request, duration) のペアで保持する
+        # （敵対的レビュー対応: 以前はフィルタと sort key で 2 回計算していた）。
+        durations = [(r, request_duration_ms(r)) for r in buffer]
+        timed = [(r, d) for r, d in durations if d is not None]
+        slowest = [
+            r for r, _ in sorted(timed, key=lambda pair: pair[1], reverse=True)[:SUMMARY_TOP_N]
+        ]
         failures = sorted(
             (r for r in buffer if r.failure is not None),
             key=lambda r: r.timestamp,
@@ -388,7 +407,7 @@ class NetworkMonitorMCP:
         """本文/URL の全文検索を行う（§16.7）。マッチングとスニペットは `redact` の実効値
         （§16.10.1）に従ったマスク後のテキストに対して行う。"""
         resolved_fields = fields if fields is not None else list(SEARCHABLE_FIELDS)
-        effective_redact = self._redact_config.enabled and redact
+        effective_redact = self._effective_redact(redact)
 
         try:
             pattern = (
@@ -422,23 +441,29 @@ class NetworkMonitorMCP:
                 if match is None:
                     continue
 
-                compact = _to_compact(redacted).model_dump(exclude_none=True)
+                compact = _compact_dump(redacted)
                 compact["matched_field"] = field
                 compact["snippet"] = _snippet(text, match)
                 results.append(compact)
                 break
 
         return {
-            "total_captured": len(self._monitor.buffer),
+            "total_captured": len(buffer),
             "matched": len(results),
             "requests": results,
         }
 
     async def export_har(self, path: str | None = None, redact: bool = True) -> dict[str, Any]:
         """バッファを HAR 1.2 形式でエクスポートする（§16.9）。WebSocket フレームは
-        HAR 1.2 の標準スキーマで表現できないため含まれない（§16.13）。"""
-        effective_redact = self._redact_config.enabled and redact
-        buffer = self._monitor.buffer
+        HAR 1.2 の標準スキーマで表現できないため含まれない（§16.13）。
+
+        エントリは request の `timestamp` 昇順（古い順）で並べる（敵対的レビュー対応:
+        以前はバッファの内部順＝response到達順のままだったため、開始が早いが完了が
+        遅いリクエストが `entries[]` の後方に来てしまい `startedDateTime` の昇順を
+        崩すことがあった）。
+        """
+        effective_redact = self._effective_redact(redact)
+        buffer = sorted(self._monitor.buffer, key=lambda r: r.timestamp)
         masked = [apply_redaction(r, effective_redact, self._redact_config) for r in buffer]
         har = build_har(masked)
 
@@ -452,10 +477,15 @@ class NetworkMonitorMCP:
 
         return {"format": "har", "entry_count": len(masked), "path": path, "har": None}
 
+    def _effective_redact(self, redact: bool) -> bool:
+        """呼び出しレベルの `redact` とセッションレベルの `self._redact_config.enabled` を
+        AND 合成する（§16.10.1）。どちらか一方でも False ならマスクしない。"""
+        return self._redact_config.enabled and redact
+
     def _to_compact_dict(self, request: NetworkRequest, effective_redact: bool) -> dict[str, Any]:
-        """`get_summary` 用の共通ヘルパー: マスクしてから `CompactNetworkRequest` に変換する。"""
+        """マスクしてから `CompactNetworkRequest` の `dict` に変換する共通ヘルパー。"""
         redacted = apply_redaction(request, effective_redact, self._redact_config)
-        return _to_compact(redacted).model_dump(exclude_none=True)
+        return _compact_dump(redacted)
 
     def _status(self, status: Literal["started", "updated"]) -> dict[str, Any]:
         return MonitorStatus(
@@ -501,6 +531,12 @@ def _to_compact(request: NetworkRequest) -> CompactNetworkRequest:
     return compact
 
 
+def _compact_dump(request: NetworkRequest) -> dict[str, Any]:
+    """`_to_compact()` + `model_dump(exclude_none=True)` の共通ヘルパー
+    （get_recent_requests/search_requests/get_summary で共通して使う）。"""
+    return _to_compact(request).model_dump(exclude_none=True)
+
+
 def _write_har_file(path: str, har: dict[str, Any]) -> None:
     """`asyncio.to_thread()` から呼び出す同期ファイル書き込み（§16.9）。"""
     with open(path, "w", encoding="utf-8") as f:
@@ -513,22 +549,6 @@ def _truncate_body(body: str | None) -> str | None:
 
     original_size = len(body)
     return body[:MAX_DETAIL_BODY_SIZE] + f"\n... [truncated from {original_size} bytes]"
-
-
-def _duration_seconds(request: NetworkRequest) -> float | None:
-    """`get_summary` の「遅いリクエスト」判定に使う所要時間（秒）（§16.6, §16.4）。
-
-    `timing`（`responseEnd`/`startTime` とも確定している場合）を優先し、
-    確定していない場合（§16.14-3）は `response_timestamp - timestamp` にフォールバックする。
-    """
-    timing = request.timing
-    if timing is not None and timing.response_end >= 0 and timing.start_time >= 0:
-        return (timing.response_end - timing.start_time) / 1000.0
-
-    if request.response_timestamp is not None:
-        return request.response_timestamp - request.timestamp
-
-    return None
 
 
 def _snippet(text: str, match: re.Match[str], context: int = SEARCH_SNIPPET_CONTEXT) -> str:

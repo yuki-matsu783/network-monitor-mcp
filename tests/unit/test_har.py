@@ -121,3 +121,58 @@ def test_headers_none_becomes_empty_list_not_error() -> None:
     har = build_har([request])
 
     assert har["log"]["entries"][0]["request"]["headers"] == []
+
+
+def test_body_size_uses_utf8_byte_length_not_char_count() -> None:
+    """敵対的レビュー対応の回帰テスト: HAR 1.2 の bodySize/content.size は
+    UTF-8 バイト数でなければならない（Python の len(str) はコードポイント数）。"""
+    japanese_body = '{"name": "田中太郎"}'  # 非 ASCII を含む
+    expected_bytes = len(japanese_body.encode("utf-8"))
+    assert expected_bytes != len(japanese_body)  # 前提: バイト数と文字数が異なる
+
+    request = NetworkRequest(
+        uuid="1",
+        url="https://example.com/x",
+        method="POST",
+        timestamp=1.0,
+        body=japanese_body,
+        response=ResponseInfo(
+            status=200, mime_type="application/json", body=japanese_body
+        ),
+        response_timestamp=1.1,
+    )
+
+    har = build_har([request])
+    entry = har["log"]["entries"][0]
+
+    assert entry["request"]["bodySize"] == expected_bytes
+    assert entry["response"]["bodySize"] == expected_bytes
+    assert entry["response"]["content"]["size"] == expected_bytes
+
+
+def test_duration_prefers_timing_over_timestamp_diff() -> None:
+    """敵対的レビュー対応の回帰テスト: `time` フィールドは（server.py の
+    get_summary と同じ）`request_duration_ms` 経由で `timing` を優先する。"""
+    request = NetworkRequest(
+        uuid="1",
+        url="https://example.com/x",
+        method="GET",
+        timestamp=0.0,
+        response=ResponseInfo(status=200, mime_type="text/plain", body="x"),
+        response_timestamp=100.0,  # タイムスタンプ差だけなら 100000ms
+        timing=TimingInfo(
+            start_time=0.0,
+            domain_lookup_start=0.0,
+            domain_lookup_end=0.0,
+            connect_start=0.0,
+            connect_end=0.0,
+            secure_connection_start=0.0,
+            request_start=0.0,
+            response_start=0.0,
+            response_end=42.0,
+        ),
+    )
+
+    har = build_har([request])
+
+    assert har["log"]["entries"][0]["time"] == 42.0

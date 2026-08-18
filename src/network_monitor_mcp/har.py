@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from network_monitor_mcp.models import NetworkRequest, TimingInfo
+from network_monitor_mcp.models import NetworkRequest, TimingInfo, request_duration_ms
 
 HAR_VERSION = "1.2"
 CREATOR_NAME = "network-monitor-mcp"
@@ -31,7 +31,7 @@ def build_har(requests: list[NetworkRequest]) -> dict[str, Any]:
 def _to_har_entry(request: NetworkRequest) -> dict[str, Any]:
     return {
         "startedDateTime": datetime.fromtimestamp(request.timestamp, tz=UTC).isoformat(),
-        "time": _total_time_ms(request),
+        "time": request_duration_ms(request) or 0.0,
         "request": _to_har_request(request),
         "response": _to_har_response(request),
         "cache": {},
@@ -48,7 +48,7 @@ def _to_har_request(request: NetworkRequest) -> dict[str, Any]:
         "headers": _to_har_headers(request.headers),
         "queryString": [],
         "headersSize": -1,
-        "bodySize": len(request.body) if request.body is not None else 0,
+        "bodySize": _byte_len(request.body),
     }
     if request.body is not None:
         entry["postData"] = {
@@ -69,13 +69,13 @@ def _to_har_response(request: NetworkRequest) -> dict[str, Any]:
             "cookies": [],
             "headers": _to_har_headers(response.headers),
             "content": {
-                "size": len(body),
+                "size": _byte_len(body),
                 "mimeType": response.mime_type,
                 "text": body,
             },
             "redirectURL": "",
             "headersSize": -1,
-            "bodySize": len(body),
+            "bodySize": _byte_len(body),
         }
 
     # response に到達しなかったリクエスト（§16.2）。HAR は response が必須のフィールドの
@@ -111,10 +111,13 @@ def _content_type(headers: dict[str, str] | None) -> str | None:
     return None
 
 
-def _total_time_ms(request: NetworkRequest) -> float:
-    if request.response_timestamp is not None:
-        return max(0.0, (request.response_timestamp - request.timestamp) * 1000)
-    return 0.0
+def _byte_len(text: str | None) -> int:
+    """HAR 1.2 の `bodySize`/`content.size` は UTF-8 バイト数で計算する（敵対的レビュー
+    対応: 以前は Python の `len(str)`＝Unicode コードポイント数を使っており、日本語等の
+    非 ASCII 文字を含む body でサイズが実際より小さく報告されていた）。"""
+    if text is None:
+        return 0
+    return len(text.encode("utf-8"))
 
 
 def _to_har_timings(timing: TimingInfo | None) -> dict[str, float]:
